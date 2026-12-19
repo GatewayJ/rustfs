@@ -461,7 +461,7 @@ fn vector_gc_stale_discovery_preserves_newer_progress() {
                 resource: resource.clone(),
                 kind,
                 head,
-                next_key: format!("{}data/a.lance", identity.dataset_prefix()),
+                next_key: Some(format!("{}data/a.lance", identity.dataset_prefix())),
                 _memory: control.reserve_memory(1024).unwrap(),
             })
         };

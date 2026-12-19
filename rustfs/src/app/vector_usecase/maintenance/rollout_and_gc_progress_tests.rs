@@ -429,6 +429,113 @@ fn interleaved_multi_page_gc_scans_preserve_progress_and_reclaim_later_pages() {
             };
             assert_eq!(live.vectors.len(), 2);
         }
+
+        // Phase 3: Regression check for competing GC batch prevention and Superseded Page-1 restart:
+        // 1) Prepare an OrphanGc batch on the final page (so `next_key` reaches EOF = None while a Queued GC job is pending).
+        // 2) Verify `PrepareGc` rejects a competing GC batch with `Conflict("GC job already pending")`.
+        // 3) Advance the live head via `PutVectors` so the pending final-page GC job resolves as `Superseded`,
+        //    and verify `gc_scan` schedules a Page-1 restart so `OrphanPrepared` rescans from Page 1 and reclaims the target.
+        let superseded_session = format!(".rustfs-table/{}/query-results/{}.session", id_a.table_id().as_str(), "e".repeat(64));
+        put_with_age(&superseded_session, Duration::hours(2)).await;
+        let head_before_write = current_head_of(&id_a, "interleaved.a").await;
+        for _page in 0..2 {
+            executor
+                .prepare(
+                    catalog.clone(),
+                    VectorMaintenancePreparationAction::PrepareGc {
+                        resource: res_a.clone(),
+                        kind: VectorMaintenanceKind::OrphanGc,
+                        expected_head: Box::new(head_before_write.clone()),
+                    },
+                    fresh_control(),
+                )
+                .await
+                .unwrap();
+        }
+        assert!(
+            !source.gc_scan.has_continuation(&res_a, VectorMaintenanceKind::OrphanGc),
+            "page 2 must reach EOF on the 38-object prefix while the page-2 OrphanGc job is still Queued"
+        );
+        let competing = executor
+            .prepare(
+                catalog.clone(),
+                VectorMaintenancePreparationAction::PrepareGc {
+                    resource: res_a.clone(),
+                    kind: VectorMaintenanceKind::HistoryGc,
+                    expected_head: Box::new(head_before_write.clone()),
+                },
+                fresh_control(),
+            )
+            .await;
+        assert!(
+            matches!(
+                competing,
+                Err(VectorMaintenanceExecutionError::Catalog(TableCatalogStoreError::Conflict(ref msg)))
+                    if msg == "GC job already pending"
+            ),
+            "prepare_gc must reject a competing GC batch while an unfinished GC job exists: {competing:?}"
+        );
+
+        fixture
+            .execute(Request::PutVectors(
+                serde_json::from_value(json!({
+                    "vectorBucketName": bucket_name,
+                    "indexName": "interleaved.a",
+                    "vectors": [{"key": "live-superseded", "data": {"float32": [0.5, 0.5]}}]
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(run_queued_jobs_for(&id_a, &res_a).await, 1);
+        native
+            .get_object_info(&storage_bucket, &superseded_session, &StorageObjectOptions::default())
+            .await
+            .expect("superseded final-page GC job must not retire objects against a changed head");
+        assert!(
+            source.gc_scan.has_continuation(&res_a, VectorMaintenanceKind::OrphanGc),
+            "superseded final-page GC job must rewind gc_scan to schedule a Page-1 restart"
+        );
+        let restart_budget = VectorMaintenanceDiscoveryBudget::new(
+            CancellationToken::new(),
+            Instant::now() + TokioDuration::from_secs(10),
+            NonZeroUsize::new(64).unwrap(),
+        );
+        let (restart_target, restart_stage) = source
+            .next_resource_target(&res_a, VectorMaintenanceResourceGcStage::OrphanPrepared, &restart_budget)
+            .await
+            .unwrap()
+            .expect("OrphanPrepared must restart OrphanGc from Page 1 after Superseded instead of returning Terminal");
+        assert_eq!(restart_stage, VectorMaintenanceResourceGcStage::OrphanPrepared);
+        assert!(matches!(
+            restart_target,
+            VectorMaintenanceTarget::PrepareGc {
+                kind: VectorMaintenanceKind::OrphanGc,
+                ..
+            }
+        ));
+        let head_after_write = current_head_of(&id_a, "interleaved.a").await;
+        for _page in 0..2 {
+            executor
+                .prepare(
+                    catalog.clone(),
+                    VectorMaintenancePreparationAction::PrepareGc {
+                        resource: res_a.clone(),
+                        kind: VectorMaintenanceKind::OrphanGc,
+                        expected_head: Box::new(head_after_write.clone()),
+                    },
+                    fresh_control(),
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(run_queued_jobs_for(&id_a, &res_a).await, 1);
+        assert!(matches!(
+            native
+                .get_object_info(&storage_bucket, &superseded_session, &StorageObjectOptions::default())
+                .await,
+            Err(StorageError::ObjectNotFound(_, _))
+        ));
     });
 }
 

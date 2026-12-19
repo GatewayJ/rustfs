@@ -657,18 +657,18 @@ impl crate::table_catalog::VectorMaintenanceExecutor<super::Backend> for Mainten
                 .source
                 .gc_scan
                 .get(resource, *kind)
-                .filter(|scan| source::same_gc_dataset_head(&scan.head, expected_head)),
+                .filter(|scan| scan.next_key.is_none() || source::same_gc_dataset_head(&scan.head, expected_head)),
             _ => None,
         };
         let result = self.prepare_action(catalog, action, control).await;
-        let is_gc_head_conflict = matches!(
+        let is_gc_retryable_conflict = matches!(
             &result,
             Err(VectorMaintenanceExecutionError::Catalog(
                 crate::table_catalog::TableCatalogStoreError::Conflict(message)
-            )) if message == "GC input changed before preparation"
+            )) if matches!(message.as_str(), "GC input changed before preparation" | "GC job already pending")
         );
         if result.is_err()
-            && !is_gc_head_conflict
+            && !is_gc_retryable_conflict
             && let Some(previous) = previous
         {
             self.source

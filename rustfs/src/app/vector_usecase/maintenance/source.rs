@@ -32,8 +32,60 @@ pub(super) struct GcContinuation {
     pub(super) resource: VectorMaintenanceResourceV1,
     pub(super) kind: VectorMaintenanceKind,
     pub(super) head: VectorMaintenanceHeadV1,
-    pub(super) next_key: String,
+    /// `Some(key)` continues scanning strictly after `key`; `None` restarts from page 1
+    /// after an in-flight GC batch was superseded following page-cursor advancement.
+    pub(super) next_key: Option<String>,
     pub(super) _memory: Arc<VectorMaintenanceMemoryReservation>,
+}
+
+pub(super) fn is_unfinished_gc_job(
+    identity: &VectorMaintenanceExecutionIdentityV1,
+    observed: &VectorMaintenanceResourceSnapshot,
+    job: &VectorMaintenanceJobSnapshot,
+) -> bool {
+    if job.job().execution_identity() != identity
+        || !matches!(job.job().kind(), VectorMaintenanceKind::HistoryGc | VectorMaintenanceKind::OrphanGc)
+    {
+        return false;
+    }
+    match job.job().state() {
+        VectorMaintenanceJobState::Queued | VectorMaintenanceJobState::Running | VectorMaintenanceJobState::RetryScheduled => {
+            true
+        }
+        VectorMaintenanceJobState::RecoveryRequired => {
+            job.job().attempt() < job.job().policy().max_attempts()
+                || observed.maintenance().is_some_and(|binding| *binding.retirement_count() > 0)
+        }
+        VectorMaintenanceJobState::Succeeded
+        | VectorMaintenanceJobState::Failed
+        | VectorMaintenanceJobState::ManualReview
+        | VectorMaintenanceJobState::PartialRecovered => false,
+    }
+}
+
+fn clamped_gc_stage_for_job_kind(
+    gc_stage: VectorMaintenanceResourceGcStage,
+    kind: VectorMaintenanceKind,
+) -> VectorMaintenanceResourceGcStage {
+    match kind {
+        VectorMaintenanceKind::HistoryGc => gc_stage.min(VectorMaintenanceResourceGcStage::HistoryPrepared),
+        VectorMaintenanceKind::OrphanGc => gc_stage.min(VectorMaintenanceResourceGcStage::OrphanPrepared),
+        VectorMaintenanceKind::CommitRecovery | VectorMaintenanceKind::CreateRecovery | VectorMaintenanceKind::DeleteRecovery => {
+            gc_stage.min(VectorMaintenanceResourceGcStage::History)
+        }
+        VectorMaintenanceKind::TextBuild | VectorMaintenanceKind::AnnBuild | VectorMaintenanceKind::Compaction => gc_stage,
+    }
+}
+
+fn existing_job_discovery_rank(kind: VectorMaintenanceKind) -> u8 {
+    match kind {
+        VectorMaintenanceKind::CommitRecovery | VectorMaintenanceKind::CreateRecovery | VectorMaintenanceKind::DeleteRecovery => {
+            0
+        }
+        VectorMaintenanceKind::HistoryGc => 1,
+        VectorMaintenanceKind::OrphanGc => 2,
+        VectorMaintenanceKind::TextBuild | VectorMaintenanceKind::AnnBuild | VectorMaintenanceKind::Compaction => 3,
+    }
 }
 
 #[derive(Default)]
@@ -88,6 +140,20 @@ impl GcContinuationState {
         {
             table.entries.remove(idx);
         }
+    }
+
+    pub(super) fn schedule_restart(&self, restart: Arc<GcContinuation>) {
+        let mut table = self.inner.lock();
+        if let Some(idx) = table
+            .entries
+            .iter()
+            .position(|entry| entry.resource == restart.resource && entry.kind == restart.kind)
+        {
+            table.entries.remove(idx);
+        } else if table.entries.len() >= MAX_GC_CONTINUATIONS {
+            return;
+        }
+        table.entries.push_back(restart);
     }
 
     pub(super) fn replace(
@@ -413,6 +479,13 @@ impl MaintenanceSource {
             if emitted_resources.contains(&scan.identity) {
                 continue;
             }
+            if scan.kind == VectorMaintenanceKind::OrphanGc
+                && self
+                    .gc_scan
+                    .has_continuation(&scan.resource, VectorMaintenanceKind::HistoryGc)
+            {
+                continue;
+            }
             let min_calls_for_head = targets.len().saturating_mul(2).saturating_add(2);
             if budget.remaining_calls() < min_calls_for_head {
                 emitted_resources.push(scan.identity.clone());
@@ -456,7 +529,7 @@ impl MaintenanceSource {
                 self.replace_gc_continuation(&scan.resource, scan.kind, Some(&scan), None);
                 continue;
             };
-            if !same_gc_dataset_head(&scan.head, current_head) {
+            if scan.next_key.is_some() && !same_gc_dataset_head(&scan.head, current_head) {
                 self.replace_gc_continuation(&scan.resource, scan.kind, Some(&scan), None);
                 continue;
             }
@@ -464,14 +537,18 @@ impl MaintenanceSource {
             // racing a stale `expected_head` against an in-flight retirement commit and dispatch any
             // queued job before preparing the next GC page.
             let mut has_active_running_job = false;
-            let mut pending_job_target = None;
+            let mut has_deferred_recovery_inspection = false;
+            let mut pending_job_target: Option<(u8, VectorMaintenanceTarget)> = None;
             let min_calls_for_existing_job = targets.len().saturating_mul(2).saturating_add(3);
-            if budget.remaining_calls() >= min_calls_for_existing_job
-                && let Ok(page) = catalog
-                    .list_vector_maintenance_jobs(&scan.identity, None, page_size, budget)
+            let mut job_cursor = None;
+            while budget.remaining_calls() >= min_calls_for_existing_job {
+                let Ok(page) = catalog
+                    .list_vector_maintenance_jobs(&scan.identity, job_cursor.as_ref(), page_size, budget)
                     .await
-            {
-                let (jobs, _) = page.into_parts();
+                else {
+                    break;
+                };
+                let (jobs, next) = page.into_parts();
                 let now = OffsetDateTime::now_utc();
                 for job in jobs {
                     if *job.job().state() == VectorMaintenanceJobState::Running
@@ -482,28 +559,46 @@ impl MaintenanceSource {
                         has_active_running_job = true;
                         break;
                     }
-                    if pending_job_target.is_none()
-                        && let Some(target) =
-                            self.classify_existing_job(&observed, scan.resource.clone(), &job, budget.include_optimizations())?
-                        && matches!(
-                            target,
-                            VectorMaintenanceTarget::ExistingJob { .. }
-                                | VectorMaintenanceTarget::InspectRetirementRecovery { .. }
-                        )
+                    if matches!(job.job().kind(), VectorMaintenanceKind::HistoryGc | VectorMaintenanceKind::OrphanGc)
+                        && !is_unfinished_gc_job(&self.identity, &observed, &job)
                     {
-                        pending_job_target = Some(target);
+                        continue;
+                    }
+                    let rank = existing_job_discovery_rank(*job.job().kind());
+                    if let Some(target) =
+                        self.classify_existing_job(&observed, scan.resource.clone(), &job, budget.include_optimizations())?
+                    {
+                        match target {
+                            VectorMaintenanceTarget::ExistingJob { .. } => {
+                                if pending_job_target.as_ref().is_none_or(|(best, _)| rank < *best) {
+                                    pending_job_target = Some((rank, target));
+                                }
+                            }
+                            VectorMaintenanceTarget::InspectRetirementRecovery { .. } => {
+                                has_deferred_recovery_inspection = true;
+                            }
+                            _ => {}
+                        }
                     }
                 }
+                if has_active_running_job || next.is_none() || budget.stopped() {
+                    break;
+                }
+                job_cursor = next;
             }
-            if has_active_running_job {
+            if has_active_running_job || (has_deferred_recovery_inspection && pending_job_target.is_none()) {
                 continue;
             }
             emitted_resources.push(scan.identity.clone());
-            targets.push(pending_job_target.unwrap_or_else(|| VectorMaintenanceTarget::PrepareGc {
-                resource: scan.resource.clone(),
-                kind: scan.kind,
-                expected_head: Box::new(current_head.clone()),
-            }));
+            targets.push(
+                pending_job_target
+                    .map(|(_, target)| target)
+                    .unwrap_or_else(|| VectorMaintenanceTarget::PrepareGc {
+                        resource: scan.resource.clone(),
+                        kind: scan.kind,
+                        expected_head: Box::new(current_head.clone()),
+                    }),
+            );
             emitted += 1;
         }
         Ok(())
@@ -856,7 +951,7 @@ impl MaintenanceSource {
         let mut job_cursor = None;
         let mut has_succeeded_create_recovery = false;
         let mut has_succeeded_delete_intent_recovery = false;
-        let mut executable_job = None;
+        let mut executable_job: Option<(u8, VectorMaintenanceTarget, VectorMaintenanceResourceGcStage)> = None;
         let mut retirement_recovery_inspection = None;
         let mut commit_recovery_prep = None;
         let mut deferred_gc_inspection = None;
@@ -889,44 +984,58 @@ impl MaintenanceSource {
                 };
                 match &target {
                     VectorMaintenanceTarget::ExistingJob { .. } => {
-                        if executable_job.is_none() {
-                            executable_job = Some(target);
+                        let rank = existing_job_discovery_rank(*job.job().kind());
+                        if executable_job.as_ref().is_none_or(|(best_rank, _, _)| rank < *best_rank) {
+                            let next_stage = clamped_gc_stage_for_job_kind(gc_stage, *job.job().kind());
+                            executable_job = Some((rank, target, next_stage));
                         }
                     }
                     VectorMaintenanceTarget::InspectRetirementRecovery { .. }
                         if matches!(job.job().kind(), VectorMaintenanceKind::HistoryGc | VectorMaintenanceKind::OrphanGc) =>
                     {
-                        let can_transition = *job.job().state() != VectorMaintenanceJobState::ManualReview
-                            && (job.job().attempt() < job.job().policy().max_attempts()
-                                || observed.maintenance().is_some_and(|binding| *binding.retirement_count() > 0));
-                        if can_transition && deferred_gc_inspection.is_none() {
-                            deferred_gc_inspection = Some(target);
+                        let can_transition = is_unfinished_gc_job(&self.identity, &observed, &job);
+                        let stage = if *job.job().kind() == VectorMaintenanceKind::HistoryGc {
+                            gc_stage.min(VectorMaintenanceResourceGcStage::History)
+                        } else {
+                            gc_stage.min(VectorMaintenanceResourceGcStage::Orphan)
+                        };
+                        if can_transition
+                            && deferred_gc_inspection
+                                .as_ref()
+                                .is_none_or(|(_, existing_stage)| stage < *existing_stage)
+                        {
+                            deferred_gc_inspection = Some((target, stage));
                         }
                     }
                     VectorMaintenanceTarget::InspectRetirementRecovery { .. } => {
                         if retirement_recovery_inspection.is_none() {
-                            retirement_recovery_inspection = Some(target);
+                            retirement_recovery_inspection =
+                                Some((target, gc_stage.min(VectorMaintenanceResourceGcStage::History)));
                         }
                     }
                     VectorMaintenanceTarget::PrepareRecovery { .. } if commit_recovery_prep.is_none() => {
-                        commit_recovery_prep = Some(target);
+                        commit_recovery_prep = Some((target, gc_stage.min(VectorMaintenanceResourceGcStage::History)));
                     }
                     _ => {}
                 }
             }
-            if executable_job.is_some() || next.is_none() || budget.stopped() {
+            if executable_job.as_ref().is_some_and(|(rank, _, _)| *rank == 0) || next.is_none() || budget.stopped() {
                 break;
             }
             job_cursor = next;
         }
-        if let Some(target) = executable_job.or(retirement_recovery_inspection).or(commit_recovery_prep) {
-            return Ok(Some((target, gc_stage)));
+        if let Some((target, next_stage)) = executable_job
+            .map(|(_, target, stage)| (target, stage))
+            .or(retirement_recovery_inspection)
+            .or(commit_recovery_prep)
+        {
+            return Ok(Some((target, next_stage)));
         }
         let Some(preparation) = self.classify_preparation(&observed, resource.clone(), budget).await? else {
             return Ok(None);
         };
         if let Some(target) = preparation {
-            return Ok(Some((target, gc_stage)));
+            return Ok(Some((target, gc_stage.min(VectorMaintenanceResourceGcStage::History))));
         }
         let recovery_kind = match observed.state() {
             VectorMaintenanceResourceState::Pending if !has_succeeded_create_recovery => {
@@ -947,7 +1056,7 @@ impl MaintenanceSource {
                     kind,
                     expected_source: VectorMaintenanceSourceV1::try_new(source_kind, reference.into())?,
                 },
-                gc_stage,
+                gc_stage.min(VectorMaintenanceResourceGcStage::History),
             )));
         }
         if observed.maintenance().is_some() {
@@ -977,7 +1086,7 @@ impl MaintenanceSource {
                                 authority.authorization_ref().into(),
                             )?,
                         },
-                        gc_stage,
+                        gc_stage.min(VectorMaintenanceResourceGcStage::History),
                     )));
                 }
                 if next.is_none() || budget.stopped() {
@@ -986,30 +1095,28 @@ impl MaintenanceSource {
                 retirement_cursor = next;
             }
         }
-        if let Some(target) = deferred_gc_inspection {
-            return Ok(Some((target, gc_stage)));
+        if let Some((target, next_stage)) = deferred_gc_inspection {
+            return Ok(Some((target, next_stage)));
         }
         let Some(head) = observed.head().filter(|_| observed.maintenance().is_some()) else {
             return Ok(None);
         };
         let has_gc_continuation = |kind: VectorMaintenanceKind| self.gc_scan.has_continuation(resource, kind);
-        let next = match gc_stage {
-            VectorMaintenanceResourceGcStage::History => {
-                Some((VectorMaintenanceKind::HistoryGc, VectorMaintenanceResourceGcStage::HistoryPrepared))
-            }
-            VectorMaintenanceResourceGcStage::HistoryPrepared => {
-                if has_gc_continuation(VectorMaintenanceKind::HistoryGc) {
+        let next = if has_gc_continuation(VectorMaintenanceKind::HistoryGc) && gc_stage != VectorMaintenanceResourceGcStage::Done
+        {
+            Some((VectorMaintenanceKind::HistoryGc, VectorMaintenanceResourceGcStage::HistoryPrepared))
+        } else {
+            match gc_stage {
+                VectorMaintenanceResourceGcStage::History => {
                     Some((VectorMaintenanceKind::HistoryGc, VectorMaintenanceResourceGcStage::HistoryPrepared))
-                } else {
+                }
+                VectorMaintenanceResourceGcStage::HistoryPrepared | VectorMaintenanceResourceGcStage::Orphan => {
                     Some((VectorMaintenanceKind::OrphanGc, VectorMaintenanceResourceGcStage::OrphanPrepared))
                 }
+                VectorMaintenanceResourceGcStage::OrphanPrepared => has_gc_continuation(VectorMaintenanceKind::OrphanGc)
+                    .then_some((VectorMaintenanceKind::OrphanGc, VectorMaintenanceResourceGcStage::OrphanPrepared)),
+                VectorMaintenanceResourceGcStage::Done => None,
             }
-            VectorMaintenanceResourceGcStage::Orphan => {
-                Some((VectorMaintenanceKind::OrphanGc, VectorMaintenanceResourceGcStage::OrphanPrepared))
-            }
-            VectorMaintenanceResourceGcStage::OrphanPrepared => has_gc_continuation(VectorMaintenanceKind::OrphanGc)
-                .then_some((VectorMaintenanceKind::OrphanGc, VectorMaintenanceResourceGcStage::OrphanPrepared)),
-            VectorMaintenanceResourceGcStage::Done => None,
         };
         Ok(next.map(|(kind, next_stage)| {
             (
@@ -1101,189 +1208,304 @@ impl MaintenanceSource {
                 .ok_or_else(|| TableCatalogStoreError::Invalid("missing discovery resource".into()))?;
             let resource = VectorMaintenanceResourceV1::try_new(observed.resource(), observed.namespace(), observed.name())?;
             use VectorMaintenanceResourceStage as Stage;
-            let target =
-                match active.resource_stage {
-                    Stage::ExistingJobs => {
-                        let (jobs, next) = catalog
-                            .list_vector_maintenance_jobs(observed.resource(), active.jobs.as_ref(), one, budget)
+            let target = match active.resource_stage {
+                Stage::ExistingJobs => {
+                    let (jobs, next) = catalog
+                        .list_vector_maintenance_jobs(observed.resource(), active.jobs.as_ref(), one, budget)
+                        .await?
+                        .into_parts();
+                    active.jobs = next;
+                    if active.jobs.is_none() {
+                        active.resource_stage = Stage::Preparation;
+                    }
+                    match jobs.into_iter().next() {
+                        Some(job) => {
+                            if job.job().execution_identity() == &self.identity
+                                && *job.job().state() == VectorMaintenanceJobState::Succeeded
+                                && (*job.job().kind() == VectorMaintenanceKind::CreateRecovery
+                                    || (*job.job().kind() == VectorMaintenanceKind::DeleteRecovery
+                                        && job
+                                            .job()
+                                            .input()
+                                            .source()
+                                            .as_ref()
+                                            .is_some_and(|source| *source.kind() == VectorMaintenanceSourceKind::DeleteIntent)))
+                            {
+                                active.has_succeeded_intent_recovery = true;
+                            }
+                            self.classify_existing_job(observed, resource, &job, budget.include_optimizations())?
+                        }
+                        None => None,
+                    }
+                }
+                Stage::Preparation => {
+                    let Some(target) = self.classify_preparation(observed, resource, budget).await? else {
+                        return Ok(Advance::Continue);
+                    };
+                    active.resource_stage = Stage::Recovery;
+                    target
+                }
+                Stage::Recovery => {
+                    active.resource_stage = Stage::Retirements;
+                    let kind = match observed.state() {
+                        VectorMaintenanceResourceState::Pending if !active.has_succeeded_intent_recovery => {
+                            Some((VectorMaintenanceKind::CreateRecovery, VectorMaintenanceSourceKind::CreateIntent))
+                        }
+                        VectorMaintenanceResourceState::Deleting => {
+                            Some((VectorMaintenanceKind::DeleteRecovery, VectorMaintenanceSourceKind::DeleteIntent))
+                        }
+                        VectorMaintenanceResourceState::Deleted if !active.has_succeeded_intent_recovery => {
+                            Some((VectorMaintenanceKind::DeleteRecovery, VectorMaintenanceSourceKind::DeleteIntent))
+                        }
+                        _ => None,
+                    };
+                    match (kind, observed.source_intent()) {
+                        (Some((kind, source_kind)), Some(reference)) => Some(VectorMaintenanceTarget::PrepareRecovery {
+                            resource,
+                            kind,
+                            expected_source: VectorMaintenanceSourceV1::try_new(source_kind, reference.into())?,
+                        }),
+                        _ => None,
+                    }
+                }
+                Stage::Retirements => {
+                    if observed.maintenance().is_none() {
+                        active.resource_stage = if budget.include_optimizations() {
+                            Stage::Ann
+                        } else {
+                            Stage::Gc
+                        };
+                        None
+                    } else {
+                        let (authorities, next) = catalog
+                            .list_vector_retirement_authorities(
+                                observed.resource(),
+                                observed.namespace(),
+                                observed.name(),
+                                active.retirements.as_ref(),
+                                one,
+                                budget,
+                            )
                             .await?
                             .into_parts();
-                        active.jobs = next;
-                        if active.jobs.is_none() {
-                            active.resource_stage = Stage::Preparation;
-                        }
-                        match jobs.into_iter().next() {
-                            Some(job) => {
-                                if job.job().execution_identity() == &self.identity
-                                    && *job.job().state() == VectorMaintenanceJobState::Succeeded
-                                    && (*job.job().kind() == VectorMaintenanceKind::CreateRecovery
-                                        || (*job.job().kind() == VectorMaintenanceKind::DeleteRecovery
-                                            && job.job().input().source().as_ref().is_some_and(|source| {
-                                                *source.kind() == VectorMaintenanceSourceKind::DeleteIntent
-                                            })))
-                                {
-                                    active.has_succeeded_intent_recovery = true;
-                                }
-                                self.classify_existing_job(observed, resource, &job, budget.include_optimizations())?
-                            }
-                            None => None,
-                        }
-                    }
-                    Stage::Preparation => {
-                        let Some(target) = self.classify_preparation(observed, resource, budget).await? else {
-                            return Ok(Advance::Continue);
-                        };
-                        active.resource_stage = Stage::Recovery;
-                        target
-                    }
-                    Stage::Recovery => {
-                        active.resource_stage = Stage::Retirements;
-                        let kind = match observed.state() {
-                            VectorMaintenanceResourceState::Pending if !active.has_succeeded_intent_recovery => {
-                                Some((VectorMaintenanceKind::CreateRecovery, VectorMaintenanceSourceKind::CreateIntent))
-                            }
-                            VectorMaintenanceResourceState::Deleting => {
-                                Some((VectorMaintenanceKind::DeleteRecovery, VectorMaintenanceSourceKind::DeleteIntent))
-                            }
-                            VectorMaintenanceResourceState::Deleted if !active.has_succeeded_intent_recovery => {
-                                Some((VectorMaintenanceKind::DeleteRecovery, VectorMaintenanceSourceKind::DeleteIntent))
-                            }
-                            _ => None,
-                        };
-                        match (kind, observed.source_intent()) {
-                            (Some((kind, source_kind)), Some(reference)) => Some(VectorMaintenanceTarget::PrepareRecovery {
-                                resource,
-                                kind,
-                                expected_source: VectorMaintenanceSourceV1::try_new(source_kind, reference.into())?,
-                            }),
-                            _ => None,
-                        }
-                    }
-                    Stage::Retirements => {
-                        if observed.maintenance().is_none() {
+                        active.retirements = next;
+                        if active.retirements.is_none() {
                             active.resource_stage = if budget.include_optimizations() {
                                 Stage::Ann
                             } else {
                                 Stage::Gc
                             };
-                            None
-                        } else {
-                            let (authorities, next) = catalog
-                                .list_vector_retirement_authorities(
-                                    observed.resource(),
-                                    observed.namespace(),
-                                    observed.name(),
-                                    active.retirements.as_ref(),
-                                    one,
-                                    budget,
-                                )
-                                .await?
-                                .into_parts();
-                            active.retirements = next;
-                            if active.retirements.is_none() {
-                                active.resource_stage = if budget.include_optimizations() {
-                                    Stage::Ann
-                                } else {
-                                    Stage::Gc
-                                };
-                            }
-                            authorities
-                                .into_iter()
-                                .find(|authority| {
-                                    authority.execution_identity() == &self.identity
-                                        && *authority.state() != Some(VectorRetirementProgressState::Completed)
-                                })
-                                .map(|authority| {
-                                    Ok(VectorMaintenanceTarget::PrepareRecovery {
-                                        resource,
-                                        kind: VectorMaintenanceKind::DeleteRecovery,
-                                        expected_source: VectorMaintenanceSourceV1::try_new(
-                                            VectorMaintenanceSourceKind::RetirementAuthorization,
-                                            authority.authorization_ref().into(),
-                                        )?,
-                                    })
-                                })
-                                .transpose()?
                         }
+                        authorities
+                            .into_iter()
+                            .find(|authority| {
+                                authority.execution_identity() == &self.identity
+                                    && *authority.state() != Some(VectorRetirementProgressState::Completed)
+                            })
+                            .map(|authority| {
+                                Ok(VectorMaintenanceTarget::PrepareRecovery {
+                                    resource,
+                                    kind: VectorMaintenanceKind::DeleteRecovery,
+                                    expected_source: VectorMaintenanceSourceV1::try_new(
+                                        VectorMaintenanceSourceKind::RetirementAuthorization,
+                                        authority.authorization_ref().into(),
+                                    )?,
+                                })
+                            })
+                            .transpose()?
                     }
-                    Stage::Ann | Stage::Compaction => {
-                        if !budget.include_optimizations() {
-                            active.resource_stage = Stage::Gc;
-                            None
+                }
+                Stage::Ann | Stage::Compaction => {
+                    if !budget.include_optimizations() {
+                        active.resource_stage = Stage::Gc;
+                        None
+                    } else {
+                        let kind = if active.resource_stage == Stage::Ann {
+                            VectorMaintenanceKind::AnnBuild
                         } else {
-                            let kind = if active.resource_stage == Stage::Ann {
-                                VectorMaintenanceKind::AnnBuild
-                            } else {
-                                VectorMaintenanceKind::Compaction
-                            };
-                            active.resource_stage = if active.resource_stage == Stage::Ann {
-                                Stage::Compaction
-                            } else {
-                                Stage::Gc
-                            };
-                            match observed
-                                .head()
-                                .filter(|head| *head.entry_version() == 4 && *head.state() == TableCatalogEntryState::Active)
-                            {
-                                Some(head) if self.text_build_checkpoint(head)?.is_some() => None,
-                                Some(head) => {
-                                    Some(VectorMaintenanceTarget::NewJob(Box::new(VectorMaintenanceSemanticSpec::try_new(
-                                        resource,
-                                        kind,
-                                        VectorMaintenanceOrigin::Periodic,
-                                        VectorMaintenanceInputV1::try_new(Some(head.clone()), None, None)?,
-                                        self.identity.clone(),
-                                        None,
-                                        self.policy.clone(),
-                                    )?)))
-                                }
-                                None => None,
-                            }
-                        }
-                    }
-                    Stage::Gc | Stage::OrphanGc => {
-                        let kind = if active.resource_stage == Stage::Gc {
-                            VectorMaintenanceKind::HistoryGc
-                        } else {
-                            VectorMaintenanceKind::OrphanGc
+                            VectorMaintenanceKind::Compaction
                         };
-                        let allow_gc = if observed.maintenance().is_none() {
-                            false
-                        } else if observed.state() != VectorMaintenanceResourceState::Active {
-                            let Some(has_objects) = self.resource_has_any_objects(observed.resource(), budget).await? else {
-                                return Ok(Advance::Continue);
-                            };
-                            has_objects
-                        } else if budget.include_optimizations() {
-                            true
+                        active.resource_stage = if active.resource_stage == Stage::Ann {
+                            Stage::Compaction
                         } else {
-                            let Some(has_aged) = self.active_resource_has_aged_objects(observed, budget).await? else {
-                                return Ok(Advance::Continue);
-                            };
-                            has_aged
+                            Stage::Gc
                         };
-                        let target = observed
+                        match observed
                             .head()
-                            .filter(|_| allow_gc && observed.maintenance().is_some())
-                            .map(|head| VectorMaintenanceTarget::PrepareGc {
-                                resource,
-                                kind,
-                                expected_head: Box::new(head.clone()),
-                            });
+                            .filter(|head| *head.entry_version() == 4 && *head.state() == TableCatalogEntryState::Active)
+                        {
+                            Some(head) if self.text_build_checkpoint(head)?.is_some() => None,
+                            Some(head) => {
+                                Some(VectorMaintenanceTarget::NewJob(Box::new(VectorMaintenanceSemanticSpec::try_new(
+                                    resource,
+                                    kind,
+                                    VectorMaintenanceOrigin::Periodic,
+                                    VectorMaintenanceInputV1::try_new(Some(head.clone()), None, None)?,
+                                    self.identity.clone(),
+                                    None,
+                                    self.policy.clone(),
+                                )?)))
+                            }
+                            None => None,
+                        }
+                    }
+                }
+                Stage::Gc | Stage::OrphanGc => {
+                    let finish_resource = |active: &mut VectorMaintenanceActiveBucketCursor| {
+                        active.current_resource = None;
+                        active.jobs = None;
+                        active.retirements = None;
+                        active.has_succeeded_intent_recovery = false;
+                    };
+                    if active.resource_stage == Stage::OrphanGc
+                        && self.gc_scan.has_continuation(&resource, VectorMaintenanceKind::HistoryGc)
+                    {
+                        finish_resource(active);
+                        return Ok(if active.resources.is_none() {
+                            Advance::BucketComplete
+                        } else {
+                            Advance::Continue
+                        });
+                    }
+                    let kind = if active.resource_stage == Stage::Gc {
+                        VectorMaintenanceKind::HistoryGc
+                    } else {
+                        VectorMaintenanceKind::OrphanGc
+                    };
+                    let allow_gc = if observed.maintenance().is_none() {
+                        false
+                    } else if observed.state() != VectorMaintenanceResourceState::Active {
+                        let Some(has_objects) = self.resource_has_any_objects(observed.resource(), budget).await? else {
+                            return Ok(Advance::Continue);
+                        };
+                        has_objects
+                    } else if budget.include_optimizations() {
+                        true
+                    } else {
+                        let Some(has_aged) = self.active_resource_has_aged_objects(observed, budget).await? else {
+                            return Ok(Advance::Continue);
+                        };
+                        has_aged
+                    };
+                    if !allow_gc || observed.maintenance().is_none() {
                         if active.resource_stage == Stage::Gc {
                             active.resource_stage = Stage::OrphanGc;
                         } else {
-                            active.current_resource = None;
-                            active.jobs = None;
-                            active.retirements = None;
-                            active.has_succeeded_intent_recovery = false;
-                            if target.is_none() && active.resources.is_none() {
+                            finish_resource(active);
+                            if active.resources.is_none() {
                                 return Ok(Advance::BucketComplete);
                             }
                         }
-                        target
+                        None
+                    } else {
+                        if budget.remaining_calls() < 3 {
+                            return Ok(Advance::Continue);
+                        }
+                        let fresh_observed = if active.resource_stage == Stage::OrphanGc {
+                            if !budget.try_start_call() {
+                                return Ok(Advance::Continue);
+                            }
+                            match catalog
+                                .read_vector_maintenance_resource(observed.resource(), observed.namespace(), observed.name())
+                                .await
+                            {
+                                Ok(fresh) => fresh,
+                                Err(TableCatalogStoreError::NotFound(_)) => {
+                                    finish_resource(active);
+                                    return Ok(if active.resources.is_none() {
+                                        Advance::BucketComplete
+                                    } else {
+                                        Advance::Continue
+                                    });
+                                }
+                                Err(error) => return Err(error),
+                            }
+                        } else {
+                            observed.clone()
+                        };
+                        let page_size = NonZeroU16::new(32)
+                            .ok_or_else(|| TableCatalogStoreError::Invalid("invalid discovery size".into()))?;
+                        let mut job_cursor = None;
+                        let mut has_unfinished_gc = false;
+                        let mut has_running_gc = false;
+                        let mut ready_gc_target: Option<(u8, VectorMaintenanceTarget)> = None;
+                        let now = OffsetDateTime::now_utc();
+                        loop {
+                            let (jobs, next) = catalog
+                                .list_vector_maintenance_jobs(fresh_observed.resource(), job_cursor.as_ref(), page_size, budget)
+                                .await?
+                                .into_parts();
+                            for job in jobs {
+                                if !is_unfinished_gc_job(&self.identity, &fresh_observed, &job) {
+                                    continue;
+                                }
+                                has_unfinished_gc = true;
+                                if *job.job().state() == VectorMaintenanceJobState::Running
+                                    && job.job().lease().as_ref().is_some_and(|lease| {
+                                        OffsetDateTime::parse(lease.expires_at(), &Rfc3339).is_ok_and(|exp| exp > now)
+                                    })
+                                {
+                                    has_running_gc = true;
+                                    break;
+                                }
+                                let rank = existing_job_discovery_rank(*job.job().kind());
+                                if ready_gc_target.as_ref().is_none_or(|(best, _)| rank < *best)
+                                    && let Some(target) = self.classify_existing_job(
+                                        &fresh_observed,
+                                        resource.clone(),
+                                        &job,
+                                        budget.include_optimizations(),
+                                    )?
+                                    && matches!(target, VectorMaintenanceTarget::ExistingJob { .. })
+                                {
+                                    ready_gc_target = Some((rank, target));
+                                }
+                            }
+                            if has_running_gc || next.is_none() {
+                                break;
+                            }
+                            if budget.stopped() {
+                                return Ok(Advance::Continue);
+                            }
+                            job_cursor = next;
+                        }
+                        if budget.stopped() && job_cursor.is_some() {
+                            return Ok(Advance::Continue);
+                        }
+                        if has_unfinished_gc {
+                            if active.resource_stage == Stage::Gc {
+                                active.resource_stage = Stage::OrphanGc;
+                                None
+                            } else {
+                                finish_resource(active);
+                                let target = (!has_running_gc).then(|| ready_gc_target.map(|(_, t)| t)).flatten();
+                                if target.is_none() && active.resources.is_none() {
+                                    return Ok(Advance::BucketComplete);
+                                }
+                                target
+                            }
+                        } else {
+                            let target = fresh_observed
+                                .head()
+                                .filter(|_| fresh_observed.maintenance().is_some())
+                                .map(|head| VectorMaintenanceTarget::PrepareGc {
+                                    resource,
+                                    kind,
+                                    expected_head: Box::new(head.clone()),
+                                });
+                            if active.resource_stage == Stage::Gc {
+                                active.resource_stage = Stage::OrphanGc;
+                            } else {
+                                finish_resource(active);
+                                if target.is_none() && active.resources.is_none() {
+                                    return Ok(Advance::BucketComplete);
+                                }
+                            }
+                            target
+                        }
                     }
-                };
+                }
+            };
             Ok(target
                 .map(|target| Advance::Target(Box::new(target)))
                 .unwrap_or(Advance::Continue))

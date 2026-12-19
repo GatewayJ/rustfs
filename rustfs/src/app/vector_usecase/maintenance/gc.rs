@@ -509,6 +509,29 @@ impl MaintenanceExecutor {
                                     .await?
                                     .resource()
                                     .clone();
+                                let kind = *work.snapshot().job().kind();
+                                if matches!(kind, VectorMaintenanceKind::HistoryGc | VectorMaintenanceKind::OrphanGc) {
+                                    let resource = work.snapshot().job().resource();
+                                    if kind == VectorMaintenanceKind::HistoryGc {
+                                        self.source.gc_scan.clear(resource, VectorMaintenanceKind::OrphanGc);
+                                    }
+                                    if let Some(head) = observed.head().filter(|_| observed.maintenance().is_some())
+                                        && let Ok(identity) = resource.identity()
+                                        && let Ok(memory) =
+                                            control.reserve_memory(std::mem::size_of::<source::GcContinuation>() as u64)
+                                    {
+                                        self.source.gc_scan.schedule_restart(Arc::new(source::GcContinuation {
+                                            identity,
+                                            resource: resource.clone(),
+                                            kind,
+                                            head: head.clone(),
+                                            next_key: None,
+                                            _memory: memory,
+                                        }));
+                                    } else {
+                                        self.source.gc_scan.clear(resource, kind);
+                                    }
+                                }
                                 return Ok(VectorMaintenanceExecutionOutcome::NoWork {
                                     observed: Box::new(observed),
                                     reason: VectorMaintenanceNoWorkReason::Superseded,

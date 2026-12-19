@@ -219,6 +219,7 @@ impl MaintenanceExecutor {
                 .await?;
             if snapshot.head() != Some(&expected_head) {
                 if let Some(previous) = &continuation
+                    && previous.next_key.is_some()
                     && snapshot
                         .head()
                         .is_none_or(|current_head| !source::same_gc_dataset_head(&previous.head, current_head))
@@ -227,7 +228,42 @@ impl MaintenanceExecutor {
                 }
                 return Err(TableCatalogStoreError::Conflict("GC input changed before preparation".into()).into());
             }
+            if kind == VectorMaintenanceKind::OrphanGc
+                && self
+                    .source
+                    .gc_scan
+                    .has_continuation(&resource, VectorMaintenanceKind::HistoryGc)
+            {
+                return Err(TableCatalogStoreError::Conflict("GC job already pending".into()).into());
+            }
             let guard = catalog.begin_vector_maintenance_resource_operation(&snapshot).await?;
+            let check_budget = VectorMaintenanceDiscoveryBudget::new(
+                control.stop_new_work.clone(),
+                control
+                    .admission_deadline
+                    .min(tokio::time::Instant::now() + std::time::Duration::from_secs(30)),
+                NonZeroUsize::new(128).ok_or_else(|| TableCatalogStoreError::Invalid("invalid discovery budget".into()))?,
+            );
+            let job_page_size =
+                NonZeroU16::new(32).ok_or_else(|| TableCatalogStoreError::Invalid("invalid discovery limit".into()))?;
+            let mut job_cursor = None;
+            loop {
+                let (jobs, next) = catalog
+                    .list_vector_maintenance_jobs(&identity, job_cursor.as_ref(), job_page_size, &check_budget)
+                    .await?
+                    .into_parts();
+                if jobs
+                    .iter()
+                    .any(|existing| source::is_unfinished_gc_job(&self.source.identity, &snapshot, existing))
+                {
+                    return Err(TableCatalogStoreError::Conflict("GC job already pending".into()).into());
+                }
+                if next.is_none() || check_budget.stopped() {
+                    break;
+                }
+                job_cursor = next;
+            }
+            control.check_admission()?;
             let (bound, adapter) = self
                 .preparation_adapter(
                     catalog.clone(),
@@ -257,7 +293,7 @@ impl MaintenanceExecutor {
             let start_after = continuation
                 .as_ref()
                 .filter(|scan| source::same_gc_dataset_head(&scan.head, &expected_head))
-                .map(|scan| scan.next_key.as_str());
+                .and_then(|scan| scan.next_key.as_deref());
             let page = bound
                 .list_vector_maintenance_object_candidates(
                     &guard,
@@ -430,7 +466,7 @@ impl MaintenanceExecutor {
                     resource: resource.clone(),
                     kind,
                     head,
-                    next_key,
+                    next_key: Some(next_key),
                     _memory: control.reserve_memory(bytes)?,
                 }))
             }
