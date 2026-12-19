@@ -524,6 +524,11 @@ impl MaintenanceExecutor {
                 let progress = catalog.read_vector_retirement_progress(&guard, &authorization).await?;
                 self.gc_state.forget_terminal(&progress);
                 if *progress.state() == VectorRetirementProgressState::Completed {
+                    if *work.snapshot().job().kind() == VectorMaintenanceKind::HistoryGc {
+                        self.source
+                            .gc_scan
+                            .clear(work.snapshot().job().resource(), VectorMaintenanceKind::OrphanGc);
+                    }
                     return completed_retirement(&catalog, &guard, &work, &authorization).await;
                 }
                 let target = progress
@@ -1180,7 +1185,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial]
+    #[serial_test::serial(vector_maintenance)]
     fn native_recovery_metadata_failure_retains_actual_no_delete_attempt_completion() {
         crate::app::gating_test_env::run_large_stack_test("recovery-metadata-failure", || {
             failed_native_recovery(RecoveryFailurePoint::ObjectMetadata)
@@ -1188,7 +1193,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial]
+    #[serial_test::serial(vector_maintenance)]
     fn native_recovery_readmission_read_failure_retains_actual_no_delete_attempt_completion() {
         crate::app::gating_test_env::run_large_stack_test("recovery-readmission-read-failure", || {
             failed_native_recovery(RecoveryFailurePoint::ReadmissionProgress)
@@ -1196,7 +1201,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial]
+    #[serial_test::serial(vector_maintenance)]
     fn native_recovery_progress_response_loss_rejects_no_delete_attempt_completion() {
         crate::app::gating_test_env::run_large_stack_test("recovery-progress-response-loss", || {
             failed_native_recovery(RecoveryFailurePoint::ProgressResponse)
@@ -1582,7 +1587,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
+    #[serial_test::serial(vector_maintenance)]
     async fn native_recovery_reads_encrypted_object_metadata_without_kms_access() {
         use crate::app::storage_api::object_usecase::contract::object::ObjectOperations as _;
         use crate::app::storage_api::test::sse::{kms_sse_dek_provider_for_test, set_sse_dek_provider_for_test};
@@ -1661,7 +1666,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
+    #[serial_test::serial(vector_maintenance)]
     async fn native_retirement_recovery_preserves_replacement_and_rejects_stale_incarnation() {
         let (request, access, store, _reset) = managed_request_fixture_with_encryption(ManagedEncryption::Unencrypted).await;
         let bucket = access.bucket().storage_bucket_id().as_str();
@@ -1696,7 +1701,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
+    #[serial_test::serial(vector_maintenance)]
     async fn native_retirement_recovery_replays_absence_without_a_second_delete_receipt() {
         let (_request, access, store, _reset) = managed_request_fixture_with_encryption(ManagedEncryption::Unencrypted).await;
         let bucket = access.bucket().storage_bucket_id().as_str();
@@ -1796,7 +1801,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
+    #[serial_test::serial(vector_maintenance)]
     async fn native_retirement_recovery_waits_for_cancelled_physical_delete() {
         use crate::app::storage_api::test::{
             LocalPublicationPause, LocalPublicationStage, ReadOptions, StorageDiskRpcExt as _, find_local_disk_by_ref,

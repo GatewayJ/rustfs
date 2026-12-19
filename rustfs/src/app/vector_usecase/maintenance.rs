@@ -656,17 +656,23 @@ impl crate::table_catalog::VectorMaintenanceExecutor<super::Backend> for Mainten
             } => self
                 .source
                 .gc_scan
-                .lock()
-                .as_ref()
-                .filter(|scan| scan.resource == *resource && scan.kind == *kind && scan.head == **expected_head)
-                .cloned(),
+                .get(resource, *kind)
+                .filter(|scan| source::same_gc_dataset_head(&scan.head, expected_head)),
             _ => None,
         };
         let result = self.prepare_action(catalog, action, control).await;
+        let is_gc_head_conflict = matches!(
+            &result,
+            Err(VectorMaintenanceExecutionError::Catalog(
+                crate::table_catalog::TableCatalogStoreError::Conflict(message)
+            )) if message == "GC input changed before preparation"
+        );
         if result.is_err()
+            && !is_gc_head_conflict
             && let Some(previous) = previous
         {
-            self.source.replace_gc_continuation(Some(&previous), None);
+            self.source
+                .replace_gc_continuation(&previous.resource, previous.kind, Some(&previous), None);
         }
         result
     }

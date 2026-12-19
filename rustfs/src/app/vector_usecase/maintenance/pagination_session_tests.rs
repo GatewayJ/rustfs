@@ -31,7 +31,7 @@ async fn another_service_page(fixture: &Fixture, request: Request) -> crate::vec
 }
 
 #[test]
-#[serial_test::serial]
+#[serial_test::serial(vector_maintenance)]
 fn native_pagination_rechecks_iam_and_retires_only_expired_sessions() {
     run_large_stack_test("native-pagination-session", || async {
         let (fixture, executor, catalog, initial, _) = fixture().await;
@@ -294,7 +294,7 @@ fn native_pagination_rechecks_iam_and_retires_only_expired_sessions() {
 }
 
 #[test]
-#[serial_test::serial]
+#[serial_test::serial(vector_maintenance)]
 fn cross_node_pagination_survives_continuous_overwrites_and_deletes_then_reclaims_after_retention() {
     use crate::app::storage_api::test::RUSTFS_META_BUCKET;
     use crate::app::storage_api::test::contract::list::ListOperations as _;

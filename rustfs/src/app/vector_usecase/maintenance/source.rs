@@ -5,22 +5,156 @@
 
 use super::*;
 use crate::table_catalog::*;
+use std::collections::VecDeque;
 use std::num::{NonZeroU16, NonZeroUsize};
+
+pub(super) const MAX_GC_CONTINUATIONS: usize = 64;
+
+/// True when `current` still points at the exact same live dataset manifest/state as `saved`,
+/// allowing a multi-page GC scan to continue past earlier retirement batches on that same dataset head.
+pub(super) fn same_gc_dataset_head(saved: &VectorMaintenanceHeadV1, current: &VectorMaintenanceHeadV1) -> bool {
+    saved.entry_version() == current.entry_version()
+        && saved.state() == current.state()
+        && saved.binding() == current.binding()
+        && current.generation() >= saved.generation()
+}
 
 pub(super) struct MaintenanceSource {
     pub(super) app: Arc<AppContext>,
     pub(super) backend: super::super::Backend,
     pub(super) identity: VectorMaintenanceExecutionIdentityV1,
     pub(super) policy: VectorMaintenancePolicyV1,
-    pub(super) gc_scan: parking_lot::Mutex<Option<Arc<GcContinuation>>>,
+    pub(super) gc_scan: GcContinuationState,
 }
 
 pub(super) struct GcContinuation {
+    pub(super) identity: CatalogResourceIdentity,
     pub(super) resource: VectorMaintenanceResourceV1,
     pub(super) kind: VectorMaintenanceKind,
     pub(super) head: VectorMaintenanceHeadV1,
     pub(super) next_key: String,
     pub(super) _memory: Arc<VectorMaintenanceMemoryReservation>,
+}
+
+#[derive(Default)]
+pub(super) struct GcContinuationState {
+    inner: parking_lot::Mutex<GcContinuationTable>,
+}
+
+#[derive(Default)]
+struct GcContinuationTable {
+    entries: VecDeque<Arc<GcContinuation>>,
+    prefer_continuation_next: bool,
+}
+
+impl GcContinuationState {
+    pub(super) fn get(&self, resource: &VectorMaintenanceResourceV1, kind: VectorMaintenanceKind) -> Option<Arc<GcContinuation>> {
+        self.inner
+            .lock()
+            .entries
+            .iter()
+            .find(|entry| &entry.resource == resource && entry.kind == kind)
+            .cloned()
+    }
+
+    pub(super) fn has_continuation(&self, resource: &VectorMaintenanceResourceV1, kind: VectorMaintenanceKind) -> bool {
+        self.inner
+            .lock()
+            .entries
+            .iter()
+            .any(|entry| &entry.resource == resource && entry.kind == kind)
+    }
+
+    pub(super) fn has_resource(&self, identity: &CatalogResourceIdentity) -> bool {
+        self.inner.lock().entries.iter().any(|entry| &entry.identity == identity)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.inner.lock().entries.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.inner.lock().entries.len()
+    }
+
+    pub(super) fn clear(&self, resource: &VectorMaintenanceResourceV1, kind: VectorMaintenanceKind) {
+        let mut table = self.inner.lock();
+        if let Some(idx) = table
+            .entries
+            .iter()
+            .position(|entry| &entry.resource == resource && entry.kind == kind)
+        {
+            table.entries.remove(idx);
+        }
+    }
+
+    pub(super) fn replace(
+        &self,
+        resource: &VectorMaintenanceResourceV1,
+        kind: VectorMaintenanceKind,
+        previous: Option<&Arc<GcContinuation>>,
+        next: Option<Arc<GcContinuation>>,
+    ) -> bool {
+        let mut table = self.inner.lock();
+        let existing_pos = table
+            .entries
+            .iter()
+            .position(|entry| &entry.resource == resource && entry.kind == kind);
+        match (existing_pos, previous) {
+            (Some(idx), Some(expected)) if Arc::ptr_eq(&table.entries[idx], expected) => {
+                table.entries.remove(idx);
+                if let Some(next) = next {
+                    table.entries.push_back(next);
+                }
+                true
+            }
+            (None, None) => {
+                if let Some(next) = next {
+                    if table.entries.len() >= MAX_GC_CONTINUATIONS {
+                        return false;
+                    }
+                    table.entries.push_back(next);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn upfront_quota(&self, previous_cursor_present: bool, normal_discovery_exhausted: bool, limit: usize) -> usize {
+        if limit == 0 {
+            return 0;
+        }
+        let mut table = self.inner.lock();
+        if table.entries.is_empty() {
+            return 0;
+        }
+        if normal_discovery_exhausted || table.entries.len() >= MAX_GC_CONTINUATIONS {
+            return limit;
+        }
+        if !previous_cursor_present {
+            return 0;
+        }
+        if limit >= 2 {
+            limit / 2
+        } else {
+            table.prefer_continuation_next = !table.prefer_continuation_next;
+            usize::from(table.prefer_continuation_next)
+        }
+    }
+
+    fn pop_next_rotation(&self) -> Option<Arc<GcContinuation>> {
+        let mut table = self.inner.lock();
+        let scan = table.entries.pop_front()?;
+        table.entries.push_back(scan.clone());
+        Some(scan)
+    }
+
+    fn entry_count(&self) -> usize {
+        self.inner.lock().entries.len()
+    }
 }
 
 #[async_trait::async_trait]
@@ -88,10 +222,20 @@ impl MaintenanceSource {
         let mut cursor = previous.cloned().unwrap_or_default();
         // The scheduler replaces this reservation after measuring the returned cursor.
         cursor.memory_owner = None;
+        let mut listed_buckets = previous.is_some();
         let mut buckets_exhausted = previous.is_some() && cursor.bucket_cursor.is_none();
         let mut targets = Vec::new();
         let mut failures = Vec::new();
         let mut emitted_resources = Vec::new();
+        if !budget.text_build_only() && !budget.stopped() {
+            let upfront = self.gc_scan.upfront_quota(
+                previous.is_some(),
+                buckets_exhausted && cursor.active_buckets.is_empty(),
+                limit.get(),
+            );
+            self.emit_saved_gc_continuations(upfront, budget, &mut targets, &mut emitted_resources)
+                .await?;
+        }
         while targets.len() + failures.len() < limit.get()
             && !budget.stopped()
             && (targets.is_empty() || budget.remaining_calls() > targets.len().saturating_mul(2))
@@ -115,6 +259,7 @@ impl MaintenanceSource {
                     list_vector_maintenance_buckets(&self.backend, cursor.bucket_cursor.as_ref(), count, budget)
                         .await?
                         .into_parts();
+                listed_buckets = true;
                 cursor.bucket_cursor = next;
                 buckets_exhausted = cursor.bucket_cursor.is_none();
                 cursor
@@ -175,7 +320,7 @@ impl MaintenanceSource {
                     continue;
                 }
             };
-            let result = self.advance_resource(&catalog, active, budget).await;
+            let result = self.advance_resource(&catalog, active, &emitted_resources, budget).await;
             match result {
                 Ok(Advance::Target(target)) => {
                     let target = *target;
@@ -213,21 +358,12 @@ impl MaintenanceSource {
                 (index + 1) % cursor.active_buckets.len()
             };
         }
-        if !budget.text_build_only()
-            && targets.len() + failures.len() < limit.get()
-            && let Some(scan) = self.gc_scan.lock().clone()
-        {
-            let scan_identity = scan.resource.identity()?;
-            if !emitted_resources.contains(&scan_identity) {
-                emitted_resources.push(scan_identity);
-                targets.push(VectorMaintenanceTarget::PrepareGc {
-                    resource: scan.resource.clone(),
-                    kind: scan.kind,
-                    expected_head: Box::new(scan.head.clone()),
-                });
-            }
+        if !budget.text_build_only() {
+            let remaining = limit.get().saturating_sub(targets.len() + failures.len());
+            self.emit_saved_gc_continuations(remaining, budget, &mut targets, &mut emitted_resources)
+                .await?;
         }
-        let next_cursor = (!cursor.active_buckets.is_empty() || !buckets_exhausted).then_some(cursor);
+        let next_cursor = (listed_buckets && (!cursor.active_buckets.is_empty() || !buckets_exhausted)).then_some(cursor);
         Ok(VectorMaintenanceTargetPage {
             targets,
             failures,
@@ -244,16 +380,133 @@ enum Advance {
 
 impl MaintenanceSource {
     /// Concurrent discovery passes may complete in a different order from admission.
-    pub(super) fn replace_gc_continuation(&self, previous: Option<&Arc<GcContinuation>>, next: Option<Arc<GcContinuation>>) {
-        let mut current = self.gc_scan.lock();
-        let matches = match (current.as_ref(), previous) {
-            (Some(current), Some(previous)) => Arc::ptr_eq(current, previous),
-            (None, None) => true,
-            _ => false,
-        };
-        if matches {
-            *current = next;
+    pub(super) fn replace_gc_continuation(
+        &self,
+        resource: &VectorMaintenanceResourceV1,
+        kind: VectorMaintenanceKind,
+        previous: Option<&Arc<GcContinuation>>,
+        next: Option<Arc<GcContinuation>>,
+    ) -> bool {
+        self.gc_scan.replace(resource, kind, previous, next)
+    }
+
+    async fn emit_saved_gc_continuations(
+        &self,
+        max_to_emit: usize,
+        budget: &VectorMaintenanceDiscoveryBudget,
+        targets: &mut Vec<VectorMaintenanceTarget>,
+        emitted_resources: &mut Vec<CatalogResourceIdentity>,
+    ) -> TableCatalogStoreResult<()> {
+        if max_to_emit == 0 {
+            return Ok(());
         }
+        let page_size = NonZeroU16::new(32).ok_or_else(|| TableCatalogStoreError::Invalid("invalid discovery size".into()))?;
+        let count = self.gc_scan.entry_count();
+        let mut emitted = 0;
+        for _ in 0..count {
+            if emitted >= max_to_emit {
+                break;
+            }
+            let Some(scan) = self.gc_scan.pop_next_rotation() else {
+                break;
+            };
+            if emitted_resources.contains(&scan.identity) {
+                continue;
+            }
+            let min_calls_for_head = targets.len().saturating_mul(2).saturating_add(2);
+            if budget.remaining_calls() < min_calls_for_head {
+                emitted_resources.push(scan.identity.clone());
+                targets.push(VectorMaintenanceTarget::PrepareGc {
+                    resource: scan.resource.clone(),
+                    kind: scan.kind,
+                    expected_head: Box::new(scan.head.clone()),
+                });
+                emitted += 1;
+                continue;
+            }
+            if !budget.try_start_call() {
+                break;
+            }
+            let Ok(bucket) = scan.resource.bucket().to_handle() else {
+                self.replace_gc_continuation(&scan.resource, scan.kind, Some(&scan), None);
+                continue;
+            };
+            let Ok(catalog) = Catalog::for_vector_scope(self.backend.clone(), bucket).await else {
+                continue;
+            };
+            if !budget.try_start_call() {
+                break;
+            }
+            let namespace = Namespace::parse(scan.resource.namespace())
+                .map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
+            let name =
+                CatalogName::parse(scan.resource.name()).map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
+            let observed = match catalog
+                .read_vector_maintenance_resource(&scan.identity, &namespace, &name)
+                .await
+            {
+                Ok(observed) => observed,
+                Err(TableCatalogStoreError::NotFound(_)) => {
+                    self.replace_gc_continuation(&scan.resource, scan.kind, Some(&scan), None);
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            let Some(current_head) = observed.head().filter(|_| observed.maintenance().is_some()) else {
+                self.replace_gc_continuation(&scan.resource, scan.kind, Some(&scan), None);
+                continue;
+            };
+            if !same_gc_dataset_head(&scan.head, current_head) {
+                self.replace_gc_continuation(&scan.resource, scan.kind, Some(&scan), None);
+                continue;
+            }
+            // If an earlier page on this resource already queued or started a retirement job, avoid
+            // racing a stale `expected_head` against an in-flight retirement commit and dispatch any
+            // queued job before preparing the next GC page.
+            let mut has_active_running_job = false;
+            let mut pending_job_target = None;
+            let min_calls_for_existing_job = targets.len().saturating_mul(2).saturating_add(3);
+            if budget.remaining_calls() >= min_calls_for_existing_job
+                && let Ok(page) = catalog
+                    .list_vector_maintenance_jobs(&scan.identity, None, page_size, budget)
+                    .await
+            {
+                let (jobs, _) = page.into_parts();
+                let now = OffsetDateTime::now_utc();
+                for job in jobs {
+                    if *job.job().state() == VectorMaintenanceJobState::Running
+                        && job.job().lease().as_ref().is_some_and(|lease| {
+                            OffsetDateTime::parse(lease.expires_at(), &Rfc3339).is_ok_and(|expires| expires > now)
+                        })
+                    {
+                        has_active_running_job = true;
+                        break;
+                    }
+                    if pending_job_target.is_none()
+                        && let Some(target) =
+                            self.classify_existing_job(&observed, scan.resource.clone(), &job, budget.include_optimizations())?
+                        && matches!(
+                            target,
+                            VectorMaintenanceTarget::ExistingJob { .. }
+                                | VectorMaintenanceTarget::InspectRetirementRecovery { .. }
+                        )
+                    {
+                        pending_job_target = Some(target);
+                    }
+                }
+            }
+            if has_active_running_job {
+                continue;
+            }
+            emitted_resources.push(scan.identity.clone());
+            targets.push(pending_job_target.unwrap_or_else(|| VectorMaintenanceTarget::PrepareGc {
+                resource: scan.resource.clone(),
+                kind: scan.kind,
+                expected_head: Box::new(current_head.clone()),
+            }));
+            emitted += 1;
+        }
+        Ok(())
     }
 
     pub(super) fn authorize_actions<'a>(
@@ -495,12 +748,7 @@ impl MaintenanceSource {
         budget: &VectorMaintenanceDiscoveryBudget,
     ) -> TableCatalogStoreResult<Option<bool>> {
         let identity = observed.resource();
-        if self
-            .gc_scan
-            .lock()
-            .as_ref()
-            .is_some_and(|scan| scan.resource.identity().ok().as_ref() == Some(identity))
-        {
+        if self.gc_scan.has_resource(identity) {
             return Ok(Some(true));
         }
         let now = OffsetDateTime::now_utc();
@@ -744,12 +992,7 @@ impl MaintenanceSource {
         let Some(head) = observed.head().filter(|_| observed.maintenance().is_some()) else {
             return Ok(None);
         };
-        let has_gc_continuation = |kind: VectorMaintenanceKind| {
-            self.gc_scan
-                .lock()
-                .as_ref()
-                .is_some_and(|scan| &scan.resource == resource && scan.kind == kind)
-        };
+        let has_gc_continuation = |kind: VectorMaintenanceKind| self.gc_scan.has_continuation(resource, kind);
         let next = match gc_stage {
             VectorMaintenanceResourceGcStage::History => {
                 Some((VectorMaintenanceKind::HistoryGc, VectorMaintenanceResourceGcStage::HistoryPrepared))
@@ -784,6 +1027,7 @@ impl MaintenanceSource {
         &'a self,
         catalog: &'a Catalog,
         active: &'a mut VectorMaintenanceActiveBucketCursor,
+        emitted_resources: &'a [CatalogResourceIdentity],
         budget: &'a VectorMaintenanceDiscoveryBudget,
     ) -> BoxFuture<'a, TableCatalogStoreResult<Advance>> {
         async move {
@@ -827,6 +1071,13 @@ impl MaintenanceSource {
                 };
                 let resource = VectorMaintenanceResourceV1::try_new(observed.resource(), observed.namespace(), observed.name())?;
                 return Ok(Advance::Target(Box::new(VectorMaintenanceTarget::TextBuild { resource, checkpoint })));
+            }
+            if active
+                .current_resource
+                .as_ref()
+                .is_some_and(|observed| emitted_resources.contains(observed.resource()))
+            {
+                return Ok(Advance::Continue);
             }
             if active.resource_stage == VectorMaintenanceResourceStage::Recovery
                 && let Some(previous) = active.current_resource.as_ref()

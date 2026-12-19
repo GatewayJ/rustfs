@@ -44,7 +44,7 @@ async fn uploaded_candidate() -> (Fixture, MaintenanceDriver, FaultHandle, Vecto
 }
 
 #[test]
-#[serial_test::serial]
+#[serial_test::serial(vector_maintenance)]
 fn sdk_observer_reads_actual_receipt_catalog_and_bytes() {
     run_large_stack_test("sdk-observer-actual-receipt", || async {
         let (_fixture, driver, fault, resource, token) = uploaded_candidate().await;
@@ -114,7 +114,7 @@ fn sdk_observer_reads_actual_receipt_catalog_and_bytes() {
 }
 
 #[test]
-#[serial_test::serial]
+#[serial_test::serial(vector_maintenance)]
 fn sdk_observer_revalidates_current_iam_and_resource() {
     run_large_stack_test("sdk-observer-current-authority", || async {
         let (fixture, driver, fault, resource, token) = uploaded_candidate().await;

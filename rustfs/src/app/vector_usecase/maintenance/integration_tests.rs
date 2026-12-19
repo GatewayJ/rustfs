@@ -56,7 +56,7 @@ pub(super) async fn fixture() -> (Fixture, MaintenanceExecutor, Arc<Catalog>, Ve
         ),
         identity: VectorMaintenanceExecutionIdentityV1::try_new(identity.account().into(), *identity.user_generation()).unwrap(),
         policy: VectorMaintenancePolicyV1::try_new(900, 60, 3, 5, 300).unwrap(),
-        gc_scan: parking_lot::Mutex::new(None),
+        gc_scan: source::GcContinuationState::default(),
     });
     let executor = MaintenanceExecutor::new(fixture.app.clone(), identity, fixture.service.limits, source);
     let control = VectorMaintenanceControl::new(
@@ -81,7 +81,7 @@ async fn update_text_field(fixture: &Fixture, bucket: &str, operation: &str, fie
 }
 
 #[test]
-#[serial_test::serial]
+#[serial_test::serial(vector_maintenance)]
 fn vector_text_build_dispatches_without_discovery_and_recovers_queue_overflow() {
     use tokio::time::{Duration, timeout};
 
@@ -178,7 +178,7 @@ fn vector_text_build_dispatches_without_discovery_and_recovers_queue_overflow() 
 }
 
 #[test]
-#[serial_test::serial]
+#[serial_test::serial(vector_maintenance)]
 fn vector_text_build_reopens_after_a_competing_batch_with_periodic_maintenance_disabled() {
     use std::num::{NonZeroU16, NonZeroUsize};
     use tokio::time::{Duration, Instant, timeout};
@@ -376,7 +376,7 @@ async fn interrupt_text_build(fixture: &Fixture, catalog: &Catalog, entry: &Vect
 }
 
 #[test]
-#[serial_test::serial]
+#[serial_test::serial(vector_maintenance)]
 fn vector_maintenance_preparation_uses_real_iam_and_preserves_manifest() {
     run_large_stack_test("vector-maintenance-preparation", || async {
         let (_fixture, executor, catalog, before, control) = fixture().await;
@@ -424,7 +424,7 @@ fn vector_maintenance_preparation_uses_real_iam_and_preserves_manifest() {
 }
 
 #[test]
-#[serial_test::serial]
+#[serial_test::serial(vector_maintenance)]
 fn vector_gc_stale_discovery_preserves_newer_progress() {
     use std::num::NonZeroUsize;
 
@@ -457,6 +457,7 @@ fn vector_gc_stale_discovery_preserves_newer_progress() {
         };
         let cursor = |head| {
             Arc::new(source::GcContinuation {
+                identity: identity.clone(),
                 resource: resource.clone(),
                 kind,
                 head,
@@ -465,7 +466,9 @@ fn vector_gc_stale_discovery_preserves_newer_progress() {
             })
         };
         let old = cursor(current_head().await);
-        executor.source.replace_gc_continuation(None, Some(old.clone()));
+        executor
+            .source
+            .replace_gc_continuation(&resource, kind, None, Some(old.clone()));
         let discover = async || {
             let budget = VectorMaintenanceDiscoveryBudget::new(
                 CancellationToken::new(),
@@ -511,14 +514,18 @@ fn vector_gc_stale_discovery_preserves_newer_progress() {
             .unwrap();
         let new = cursor(current_head().await);
         assert_ne!(old.head, new.head);
-        executor.source.replace_gc_continuation(Some(&old), Some(new.clone()));
+        executor
+            .source
+            .replace_gc_continuation(&resource, kind, Some(&old), Some(new.clone()));
         assert!(prepare(old.head.clone()).await.is_err());
-        assert!(Arc::ptr_eq(executor.source.gc_scan.lock().as_ref().unwrap(), &new));
+        assert!(Arc::ptr_eq(&executor.source.gc_scan.get(&resource, kind).unwrap(), &new));
         // A previously admitted page must not overwrite the new cursor on completion.
-        executor.source.replace_gc_continuation(Some(&old), None);
-        assert!(Arc::ptr_eq(executor.source.gc_scan.lock().as_ref().unwrap(), &new));
+        executor.source.replace_gc_continuation(&resource, kind, Some(&old), None);
+        assert!(Arc::ptr_eq(&executor.source.gc_scan.get(&resource, kind).unwrap(), &new));
 
-        executor.source.replace_gc_continuation(Some(&new), Some(old.clone()));
+        executor
+            .source
+            .replace_gc_continuation(&resource, kind, Some(&new), Some(old.clone()));
         assert!(prepare(*expected_head).await.is_err());
         assert!(discover().await.is_empty());
         prepare(new.head.clone())
@@ -528,7 +535,7 @@ fn vector_gc_stale_discovery_preserves_newer_progress() {
 }
 
 #[test]
-#[serial_test::serial]
+#[serial_test::serial(vector_maintenance)]
 fn vector_maintenance_preparation_rechecks_explicit_deny_before_manifest_access() {
     run_large_stack_test("vector-maintenance-preparation-denied", || async {
         let (fixture, executor, catalog, before, control) = fixture().await;
@@ -564,7 +571,7 @@ fn vector_maintenance_preparation_rechecks_explicit_deny_before_manifest_access(
 }
 
 #[test]
-#[serial_test::serial]
+#[serial_test::serial(vector_maintenance)]
 fn vector_maintenance_publication_rechecks_current_vector_policy() {
     run_large_stack_test("vector-maintenance-publication-policy", || async {
         let (fixture, executor, catalog, before, control) = fixture().await;
@@ -660,7 +667,7 @@ fn fresh_control() -> VectorMaintenanceControl {
 }
 
 #[test]
-#[serial_test::serial]
+#[serial_test::serial(vector_maintenance)]
 fn vector_maintenance_deleted_gc_reuses_complete_proof_after_first_batch() {
     use crate::app::storage_api::object_usecase::StorageObjectOptions;
     use crate::app::storage_api::object_usecase::contract::object::ObjectOperations;
@@ -990,7 +997,7 @@ fn vector_maintenance_deleted_gc_reuses_complete_proof_after_first_batch() {
 }
 
 #[test]
-#[serial_test::serial]
+#[serial_test::serial(vector_maintenance)]
 fn vector_maintenance_gc_planning_rechecks_changed_resource_tags() {
     run_large_stack_test("vector-maintenance-gc-tag-policy", || async {
         let (fixture, executor, catalog, initial, _) = fixture().await;
@@ -1076,9 +1083,11 @@ fn vector_maintenance_gc_planning_rechecks_changed_resource_tags() {
 
 #[path = "pagination_session_tests.rs"]
 mod pagination_session_tests;
+#[path = "rollout_and_gc_progress_tests.rs"]
+mod rollout_and_gc_progress_tests;
 
 #[test]
-#[serial_test::serial]
+#[serial_test::serial(vector_maintenance)]
 fn vector_maintenance_deleted_discovery_refreshes_enrolled_intent_before_recovery() {
     use crate::app::storage_api::test::RUSTFS_META_BUCKET;
     use std::num::{NonZeroU16, NonZeroUsize};
@@ -1298,7 +1307,7 @@ fn vector_maintenance_deleted_discovery_refreshes_enrolled_intent_before_recover
 }
 
 #[test]
-#[serial_test::serial]
+#[serial_test::serial(vector_maintenance)]
 fn vector_system_maintenance_executes_active_dual_gate_history_gc() {
     use crate::app::storage_api::object_usecase::StorageObjectOptions;
     use crate::app::storage_api::object_usecase::contract::object::{ListOperations as _, ObjectOperations as _};
@@ -1433,7 +1442,7 @@ fn vector_system_maintenance_executes_active_dual_gate_history_gc() {
             )
             .unwrap(),
             policy: VectorMaintenancePolicyV1::try_new(900, 60, 3, 5, 300).unwrap(),
-            gc_scan: parking_lot::Mutex::new(None),
+            gc_scan: source::GcContinuationState::default(),
         });
         let sys_executor = Arc::new(MaintenanceExecutor::new(
             fixture.app.clone(),
@@ -1558,7 +1567,7 @@ fn vector_system_maintenance_executes_active_dual_gate_history_gc() {
                         VectorMaintenanceWorkerResult::Finished(VectorMaintenanceJobState::Succeeded)
                     ));
                 }
-                if sys_executor.source.gc_scan.lock().is_none() {
+                if sys_executor.source.gc_scan.is_empty() {
                     assert!(pass > 0, "GC must traverse more than one object page");
                     return;
                 }
@@ -1594,7 +1603,7 @@ fn vector_system_maintenance_executes_active_dual_gate_history_gc() {
 }
 
 #[test]
-#[serial_test::serial]
+#[serial_test::serial(vector_maintenance)]
 fn delete_index_auto_reclaims_under_default_and_optimization_disabled_with_faults_and_single_quota_release() {
     use super::fault_test::observed_bucket_accounted_usage;
     use crate::app::storage_api::object_usecase::StorageObjectOptions;
@@ -1797,7 +1806,7 @@ fn delete_index_auto_reclaims_under_default_and_optimization_disabled_with_fault
                                 ),
                                 identity: exec_id.clone(),
                                 policy: config.job_policy().unwrap(),
-                                gc_scan: parking_lot::Mutex::new(None),
+                                gc_scan: source::GcContinuationState::default(),
                             });
                             let executor =
                                 Arc::new(MaintenanceExecutor::new(app, sys_id, fixture.service.limits, source.clone()));
@@ -2121,7 +2130,7 @@ fn delete_index_auto_reclaims_under_default_and_optimization_disabled_with_fault
                         ),
                         identity: exec_id.clone(),
                         policy: policy.clone(),
-                        gc_scan: parking_lot::Mutex::new(None),
+                        gc_scan: source::GcContinuationState::default(),
                     });
                     let executor_a =
                         MaintenanceExecutor::new(fixture.app.clone(), sys_id, fixture.service.limits, source_a.clone());
@@ -2492,7 +2501,7 @@ fn delete_index_auto_reclaims_under_default_and_optimization_disabled_with_fault
 }
 
 #[test]
-#[serial_test::serial]
+#[serial_test::serial(vector_maintenance)]
 fn active_resource_aged_objects_probe_scans_past_fresh_prefixes_without_false_positives() {
     use crate::app::storage_api::object_usecase::StorageObjectOptions;
     use crate::app::storage_api::test::contract::object::ObjectOperations as _;

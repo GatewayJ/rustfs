@@ -469,7 +469,7 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
-    #[serial_test::serial]
+    #[serial_test::serial(vector_maintenance)]
     fn maintenance_create_recovery_reuses_lifecycle_with_waiting_writer() {
         crate::app::gating_test_env::run_large_stack_test("maintenance-recovery-lifecycle", || async {
             let fixture = crate::app::vector_usecase::tests::Fixture::new().await;
@@ -595,7 +595,7 @@ mod tests {
                 ),
                 identity: execution_identity,
                 policy,
-                gc_scan: parking_lot::Mutex::new(None),
+                gc_scan: source::GcContinuationState::default(),
             });
             let executor = MaintenanceExecutor::new(
                 fixture.app.clone(),

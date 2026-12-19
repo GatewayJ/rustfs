@@ -71,7 +71,7 @@ pub(crate) fn spawn(
     })
 }
 
-fn admitted_runtime<'a>(
+pub(super) fn admitted_runtime<'a>(
     app: Arc<AppContext>,
     server: Arc<ServerContextSlot>,
     snapshot: Config,
@@ -116,7 +116,7 @@ async fn execution_context(
         backend: backend.clone(),
         identity: execution_identity.clone(),
         policy,
-        gc_scan: parking_lot::Mutex::new(None),
+        gc_scan: source::GcContinuationState::default(),
     });
     let limits = ManifestIoLimits {
         max_manifest_bytes: std::num::NonZeroU64::new(64 * 1024 * 1024).expect("positive manifest read limit"),
@@ -165,7 +165,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[serial_test::serial]
+    #[serial_test::serial(vector_maintenance)]
     fn opted_in_vector_worker_starts_with_system_identity_and_reports_clean_shutdown() {
         use crate::table_catalog::{ENV_S3VECTORS_MAINTENANCE_ENABLE, ENV_S3VECTORS_MAINTENANCE_EXECUTION_ACCOUNT};
 

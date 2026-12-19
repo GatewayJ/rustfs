@@ -996,9 +996,16 @@ pub fn execute_vector_maintenance_preparation<B: TableCatalogObjectBackend>(
             CatalogName::parse(resource.name().clone()).map_err(|error| TableCatalogStoreError::Invalid(error.to_string()))?;
         let expected: CatalogMetadataRef = (&expected).try_into()?;
         control.check_admission()?;
-        let snapshot = store
+        let snapshot = match store
             .read_vector_maintenance_resource(&resource_identity, &namespace, &name)
-            .await?;
+            .await
+        {
+            Ok(snapshot) => snapshot,
+            Err(TableCatalogStoreError::Conflict(_)) => {
+                return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged));
+            }
+            Err(error) => return Err(error.into()),
+        };
         if snapshot.observed_object() != &expected {
             return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged));
         }
@@ -1006,7 +1013,13 @@ pub fn execute_vector_maintenance_preparation<B: TableCatalogObjectBackend>(
             super::periodic::VectorMaintenancePreparationKind::Current => {
                 control.check_admission()?;
                 let bucket = resource.bucket().to_handle()?;
-                let (guard, entry) = store.begin_vector_operation(&bucket, &namespace, &name).await?;
+                let (guard, entry) = match store.begin_vector_operation(&bucket, &namespace, &name).await {
+                    Ok(opened) => opened,
+                    Err(TableCatalogStoreError::Conflict(_)) => {
+                        return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged));
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 let head = VectorMaintenanceHeadV1::from_entry(&entry)?;
                 if entry.head().resource_identity() != &resource_identity || snapshot.head() != Some(&head) {
                     return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::ResourceChanged));

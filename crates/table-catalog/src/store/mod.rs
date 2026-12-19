@@ -2822,12 +2822,30 @@ where
     ) -> TableCatalogStoreResult<TableCatalogCleanupPage> {
         let max_keys = i32::try_from(limit.get())
             .map_err(|_| TableCatalogStoreError::Invalid("catalog page size exceeds storage API range".to_string()))?;
-        let page = self
-            .store
-            .clone()
-            .list_unversioned_objects_authoritative(bucket, prefix, start_after.map(str::to_string), max_keys)
-            .await
-            .map_err(|err| storage_error_to_catalog("list authoritative catalog page", err))?;
+        // Concurrent bulk physical deletion across EC disks can momentarily unlink a shard on a
+        // subset of drives while an unlocked authoritative page walk is reading the directory;
+        // retry briefly before failing closed when read quorum is genuinely unavailable.
+        let mut attempt = 0_u8;
+        let page = loop {
+            match self
+                .store
+                .clone()
+                .list_unversioned_objects_authoritative(bucket, prefix, start_after.map(str::to_string), max_keys)
+                .await
+            {
+                Ok(page) => break page,
+                Err(StorageError::ErasureReadQuorum) if attempt < 3 => {
+                    let delay_ms = match attempt {
+                        0 => 5,
+                        1 => 15,
+                        _ => 30,
+                    };
+                    attempt += 1;
+                    tokio::time::sleep(StdDuration::from_millis(delay_ms)).await;
+                }
+                Err(err) => return Err(storage_error_to_catalog("list authoritative catalog page", err)),
+            }
+        };
         Ok(TableCatalogCleanupPage {
             objects: page
                 .objects

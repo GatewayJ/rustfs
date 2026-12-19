@@ -1131,6 +1131,7 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                 let continuation = text_notify
                     .zip(control.text_progress.clone())
                     .map(|(requests, progress)| (requests, slot.target.resource.clone(), progress));
+                let advance_notify = self.config.text_build_requests.clone();
                 let resource_continuation = self
                     .config
                     .text_build_requests
@@ -1184,12 +1185,23 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                             )
                             .with_include_optimizations(include_optimizations);
                             context.source.check_admission(&context.identity).await?;
-                            let Some((next_target, next_stage)) =
-                                context.source.next_resource_target(&target.resource, stage, &budget).await?
-                            else {
+                            let discovered = match context.source.next_resource_target(&target.resource, stage, &budget).await {
+                                Ok(discovered) => discovered,
+                                Err(TableCatalogStoreError::Conflict(_)) => {
+                                    if let Some(requests) = &advance_notify {
+                                        requests.mark_overflow();
+                                        requests.ready.notify_one();
+                                    }
+                                    return Ok(VectorMaintenanceWorkerResult::Skipped(
+                                        VectorMaintenanceNotEligible::ResourceChanged,
+                                    ));
+                                }
+                                Err(error) => return Err(error.into()),
+                            };
+                            let Some((next_target, next_stage)) = discovered else {
                                 return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::Terminal));
                             };
-                            let Some(queued) = prepare_vector_maintenance_target(
+                            let prepared = match prepare_vector_maintenance_target(
                                 backend,
                                 context.source.as_ref(),
                                 &context.identity,
@@ -1198,8 +1210,21 @@ impl<B: TableCatalogObjectBackend> VectorMaintenanceScheduler<B> {
                                 &budget,
                                 false,
                             )
-                            .await?
-                            else {
+                            .await
+                            {
+                                Ok(prepared) => prepared,
+                                Err(TableCatalogStoreError::Conflict(_)) => {
+                                    if let Some(requests) = &advance_notify {
+                                        requests.mark_overflow();
+                                        requests.ready.notify_one();
+                                    }
+                                    return Ok(VectorMaintenanceWorkerResult::Skipped(
+                                        VectorMaintenanceNotEligible::ResourceChanged,
+                                    ));
+                                }
+                                Err(error) => return Err(error.into()),
+                            };
+                            let Some(queued) = prepared else {
                                 return Ok(VectorMaintenanceWorkerResult::Skipped(VectorMaintenanceNotEligible::Terminal));
                             };
                             return Ok(VectorMaintenanceWorkerResult::NextTarget {

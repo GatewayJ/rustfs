@@ -231,7 +231,7 @@ impl MaintenanceDriver {
             backend: backend.clone(),
             identity: execution_identity.clone(),
             policy,
-            gc_scan: parking_lot::Mutex::new(None),
+            gc_scan: source::GcContinuationState::default(),
         });
         source.check_admission(&execution_identity).await?;
         let limits = ManifestIoLimits {
@@ -940,7 +940,7 @@ mod bucket_observation_tests {
     use std::error::Error;
 
     #[test]
-    #[serial_test::serial]
+    #[serial_test::serial(vector_maintenance)]
     fn bucket_observation_authorizes_before_index_and_reloads_policy() {
         run_large_stack_test("vector-bucket-observation", || async {
             let fixture = Fixture::new().await;
